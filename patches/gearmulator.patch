@@ -1,0 +1,1030 @@
+diff --git a/doc/changelog.txt b/doc/changelog.txt
+index 51d1c344..c94d7ce2 100644
+--- a/doc/changelog.txt
++++ b/doc/changelog.txt
+@@ -20,6 +20,17 @@ Plugin Manager:
+ - [Fix] BUG-10648 The plugins of an "Update all" run kept showing their last
+         download at 100% after they were through.
+ 
++JE8086:
++
++- [Fix] MIDI Learn follows the selected Upper or Lower part. The same panel
++        control can have a separate assignment on each part.
++
++- [New] JP-8000 with the v1.05 ROM: Upper and Lower are available as separate
++        stereo outputs, after the part effects. Route them in the DAW and
++        keep Output Assign on MIX OUT for stereo effects. The original Out AB
++        still carries the complete mix; mute its DAW return when listening to
++        the two part returns. JP-8080 still uses Out AB only.
++
+ 2.2.32:
+ 
+ Framework:
+diff --git a/source/framework/juce/jucePluginEditorLib/focusedParameter.cpp b/source/framework/juce/jucePluginEditorLib/focusedParameter.cpp
+index 323bb5ad..3934a793 100644
+--- a/source/framework/juce/jucePluginEditorLib/focusedParameter.cpp
++++ b/source/framework/juce/jucePluginEditorLib/focusedParameter.cpp
+@@ -27,6 +27,7 @@ namespace jucePluginEditorLib
+ 			default:
+ 				return FocusedParameter::Priority::Low;
+ 			case pluginLib::Parameter::Origin::Midi:
++			case pluginLib::Parameter::Origin::MidiLearnPart:
+ 			case pluginLib::Parameter::Origin::HostAutomation:
+ 				return FocusedParameter::Priority::Medium;
+ 			case pluginLib::Parameter::Origin::Ui:
+diff --git a/source/framework/juce/jucePluginEditorLib/parameterOverlay.cpp b/source/framework/juce/jucePluginEditorLib/parameterOverlay.cpp
+index 3f20d1e9..e7a5af74 100644
+--- a/source/framework/juce/jucePluginEditorLib/parameterOverlay.cpp
++++ b/source/framework/juce/jucePluginEditorLib/parameterOverlay.cpp
+@@ -274,7 +274,10 @@ namespace jucePluginEditorLib
+ 			});
+ 
+ 			editor.setMidiLearnSelectedParam(m_parameter);
+-			translator->startLearning(m_parameter->getDescription().name);
++			const auto& desc = m_parameter->getDescription();
++			const auto part = editor.midiLearnTargetsSelectedPart() && !desc.isNonPartSensitive()
++				? m_parameter->getPart() : pluginLib::MidiLearnMapping::AutoPart;
++			translator->startLearning(desc.name, part);
+ 
+ 			// set all overlays for this parameter to listening (multiple elements may share it)
+ 			m_overlays.forEachOverlayForParameter(m_parameter, [](ParameterOverlay& _overlay)
+diff --git a/source/framework/juce/jucePluginEditorLib/pluginEditor.cpp b/source/framework/juce/jucePluginEditorLib/pluginEditor.cpp
+index 730a1b9e..faec0df8 100644
+--- a/source/framework/juce/jucePluginEditorLib/pluginEditor.cpp
++++ b/source/framework/juce/jucePluginEditorLib/pluginEditor.cpp
+@@ -688,7 +688,10 @@ namespace jucePluginEditorLib
+ 			{
+ 				const auto& preset = translator->getPreset();
+ 				const auto mappings = preset.findMappingsByParam(param->getDescription().name);
+-				if (!mappings.empty())
++				if (std::any_of(mappings.begin(), mappings.end(), [part = param->getPart()](const auto* _mapping)
++				{
++					return _mapping->part == pluginLib::MidiLearnMapping::AutoPart || _mapping->part == part;
++				}))
+ 				{
+ 					menu.addEntry("Clear MIDI Mapping", [this, param]()
+ 					{
+@@ -1095,59 +1098,17 @@ namespace jucePluginEditorLib
+ 					_m.part != pluginLib::MidiLearnMapping::AutoPart;
+ 			});
+ 
+-		// Upgrade to AllChannels only if no existing CC mapping uses a specific channel
+-		if (!hasChannelSpecificCC)
+-			_mapping.channel = pluginLib::MidiLearnMapping::AllChannels;
+-
+-		// Upgrade to AutoPart only if no existing param mapping uses a specific part
+-		if (!hasPartSpecificParam)
+-			_mapping.part = pluginLib::MidiLearnMapping::AutoPart;
+-		else if (m_midiLearnSelectedParam)
+-			_mapping.part = m_midiLearnSelectedParam->getPart();
+-
+-		auto& m = preset.getMappings();
+-		m.erase(std::remove_if(m.begin(), m.end(),
+-			[&_mapping](const pluginLib::MidiLearnMapping& _m)
+-			{
+-				// Check if same parameter — only remove if parts collide
+-				if (_m.paramName == _mapping.paramName)
+-				{
+-					// New is AutoPart → replaces all part variants
+-					if (_mapping.part == pluginLib::MidiLearnMapping::AutoPart)
+-						return true;
+-					// Existing is AutoPart → gets replaced by specific part
+-					if (_m.part == pluginLib::MidiLearnMapping::AutoPart)
+-						return true;
+-					// Both specific → only collide if same part
+-					if (_m.part == _mapping.part)
+-						return true;
+-				}
+-
+-				// Check if same MIDI source (type + controller + channel collision)
+-				const bool sameSource = _m.type == _mapping.type &&
+-					(_m.type == pluginLib::MidiLearnMapping::Type::ChannelPressure ||
+-					 _m.type == pluginLib::MidiLearnMapping::Type::PitchBend ||
+-					 _m.controller == _mapping.controller);
+-
+-				if (!sameSource)
+-					return false;
+-
+-				// New mapping is AllChannels → remove all channel variants
+-				if (_mapping.channel == pluginLib::MidiLearnMapping::AllChannels)
+-					return true;
+-
+-				// Existing mapping is AllChannels → conflicts with any specific channel
+-				if (_m.channel == pluginLib::MidiLearnMapping::AllChannels)
+-					return true;
+-
+-				// Both are specific channels → only collide if same channel
+-				return _m.channel == _mapping.channel;
+-			}), m.end());
+-
+-		// Inherit feedback targets from preset default
+-		_mapping.feedbackTargets = preset.getDefaultFeedbackTargets();
++		// An explicitly learned part keeps the actual MIDI channel too, so two controllers with the same CC
++		// on different MIDI channels can control the two parts independently.
++		if (_mapping.part == pluginLib::MidiLearnMapping::AutoPart)
++		{
++			if (!hasChannelSpecificCC)
++				_mapping.channel = pluginLib::MidiLearnMapping::AllChannels;
++			if (hasPartSpecificParam && m_midiLearnSelectedParam)
++				_mapping.part = m_midiLearnSelectedParam->getPart();
++		}
+ 
+-		preset.addMapping(_mapping);
++		preset.addLearnedMapping(_mapping);
+ 		t->setPreset(preset);
+ 
+ 		auto* selectedParam = m_midiLearnSelectedParam;
+diff --git a/source/framework/juce/jucePluginEditorLib/pluginEditor.h b/source/framework/juce/jucePluginEditorLib/pluginEditor.h
+index 3ea72ded..a0484e8e 100644
+--- a/source/framework/juce/jucePluginEditorLib/pluginEditor.h
++++ b/source/framework/juce/jucePluginEditorLib/pluginEditor.h
+@@ -150,6 +150,7 @@ namespace jucePluginEditorLib
+ 		bool setParameters(const std::map<std::string, pluginLib::ParamValue>& _paramValues) const;
+ 
+ 		virtual void onMidiLearnRequested(const pluginLib::Parameter* _param);
++		virtual bool midiLearnTargetsSelectedPart() const { return false; }
+ 
+ 		void setMidiLearnMode(bool _enable);
+ 		bool isMidiLearnMode() const { return m_midiLearnModeActive; }
+diff --git a/source/framework/juce/jucePluginLib/controller.cpp b/source/framework/juce/jucePluginLib/controller.cpp
+index 953363a1..0ac7707e 100644
+--- a/source/framework/juce/jucePluginLib/controller.cpp
++++ b/source/framework/juce/jucePluginLib/controller.cpp
+@@ -809,6 +809,7 @@ namespace pluginLib
+ 		case Parameter::Origin::HostAutomation:
+ 			return synthLib::MidiEventSource::Host;
+ 		case Parameter::Origin::Midi:
++		case Parameter::Origin::MidiLearnPart:
+ 			return synthLib::MidiEventSource::Physical;
+ 		case Parameter::Origin::PresetChange:
+ 		case Parameter::Origin::Derived:
+diff --git a/source/framework/juce/jucePluginLib/midiLearnPreset.cpp b/source/framework/juce/jucePluginLib/midiLearnPreset.cpp
+index 95f6eb92..da7a9bc6 100644
+--- a/source/framework/juce/jucePluginLib/midiLearnPreset.cpp
++++ b/source/framework/juce/jucePluginLib/midiLearnPreset.cpp
+@@ -1,5 +1,7 @@
+ #include "midiLearnPreset.h"
+ 
++#include <algorithm>
++
+ #include "synthLib/midiTypes.h"
+ 
+ #include <juce_core/juce_core.h>
+@@ -16,6 +18,25 @@ namespace pluginLib
+ 		m_mappings.push_back(_mapping);
+ 	}
+ 
++	void MidiLearnPreset::addLearnedMapping(MidiLearnMapping _mapping)
++	{
++		m_mappings.erase(std::remove_if(m_mappings.begin(), m_mappings.end(), [&](const MidiLearnMapping& _existing)
++		{
++			if (_existing.paramName == _mapping.paramName &&
++				(_existing.part == _mapping.part || _existing.part == MidiLearnMapping::AutoPart ||
++					_mapping.part == MidiLearnMapping::AutoPart))
++				return true;
++
++			// A MIDI source can only control one learned target, even when the targets are on different parts.
++			return (_mapping.channel == MidiLearnMapping::AllChannels ||
++				_existing.channel == MidiLearnMapping::AllChannels || _existing.channel == _mapping.channel) &&
++				_existing.matchesMidiEvent(_mapping.type, _existing.channel, _mapping.controller);
++		}), m_mappings.end());
++
++		_mapping.feedbackTargets = m_defaultFeedbackTargets;
++		addMapping(_mapping);
++	}
++
+ 	void MidiLearnPreset::removeMapping(size_t _index)
+ 	{
+ 		if (_index < m_mappings.size())
+diff --git a/source/framework/juce/jucePluginLib/midiLearnPreset.h b/source/framework/juce/jucePluginLib/midiLearnPreset.h
+index 7ef5063a..ce7f623b 100644
+--- a/source/framework/juce/jucePluginLib/midiLearnPreset.h
++++ b/source/framework/juce/jucePluginLib/midiLearnPreset.h
+@@ -22,6 +22,7 @@ namespace pluginLib
+ 
+ 		// Mapping management
+ 		void addMapping(const MidiLearnMapping& _mapping);
++		void addLearnedMapping(MidiLearnMapping _mapping);
+ 		void removeMapping(size_t _index);
+ 		void clearMappings();
+ 		const std::vector<MidiLearnMapping>& getMappings() const { return m_mappings; }
+diff --git a/source/framework/juce/jucePluginLib/midiLearnTranslator.cpp b/source/framework/juce/jucePluginLib/midiLearnTranslator.cpp
+index 5a0eaeaa..fa48ef9d 100644
+--- a/source/framework/juce/jucePluginLib/midiLearnTranslator.cpp
++++ b/source/framework/juce/jucePluginLib/midiLearnTranslator.cpp
+@@ -160,11 +160,12 @@ namespace pluginLib
+ 		return false; // Not consumed
+ 	}
+ 
+-	void MidiLearnTranslator::startLearning(const std::string& _paramName)
++	void MidiLearnTranslator::startLearning(const std::string& _paramName, const uint8_t _part)
+ 	{
+ 		std::lock_guard lock(m_mutex);
+ 		m_isLearning = true;
+ 		m_learningParamName = _paramName;
++		m_learningPart = _part;
+ 		m_learningValues.clear();
+ 		m_learningChannel = 0;
+ 		m_learningController = 0;
+@@ -251,6 +252,8 @@ namespace pluginLib
+ 
+ 	void MidiLearnTranslator::applyMappingToParam(const MidiLearnMapping& _mapping, const synthLib::SMidiEvent& _event, Parameter& _param)
+ 	{
++		const auto origin = _mapping.part == MidiLearnMapping::AutoPart ? Parameter::Origin::Midi
++			: Parameter::Origin::MidiLearnPart;
+ 		if (_mapping.mode == MidiLearnMapping::Mode::RelativeSigned)
+ 		{
+ 			// Relative Signed: 0x01 = +1 (increment), 0x7F = -1 (decrement)
+@@ -267,7 +270,7 @@ namespace pluginLib
+ 			else if (value == incValue)
+ 				newValue = std::min(static_cast<int>(desc.range.getEnd()), currentValue + 1);
+ 
+-			_param.setUnnormalizedValueNotifyingHost(newValue, Parameter::Origin::Midi);
++			_param.setUnnormalizedValueNotifyingHost(newValue, origin);
+ 		}
+ 		else if (_mapping.mode == MidiLearnMapping::Mode::RelativeOffset)
+ 		{
+@@ -285,7 +288,7 @@ namespace pluginLib
+ 			else if (value == incValue)
+ 				newValue = std::min(static_cast<int>(desc.range.getEnd()), currentValue + 1);
+ 
+-			_param.setUnnormalizedValueNotifyingHost(newValue, Parameter::Origin::Midi);
++			_param.setUnnormalizedValueNotifyingHost(newValue, origin);
+ 		}
+ 		else
+ 		{
+@@ -316,7 +319,7 @@ namespace pluginLib
+ 				normalized = 1.0f - normalized;
+ 
+ 			const auto paramValue = juce::roundToInt(static_cast<float>(desc.range.getStart()) + normalized * static_cast<float>(rangeSize));
+-			_param.setUnnormalizedValueNotifyingHost(paramValue, Parameter::Origin::Midi);
++			_param.setUnnormalizedValueNotifyingHost(paramValue, origin);
+ 		}
+ 	}
+ 
+@@ -375,6 +378,7 @@ namespace pluginLib
+ 		newMapping.channel = m_learningChannel;
+ 		newMapping.controller = m_learningController;
+ 		newMapping.paramName = m_learningParamName;
++		newMapping.part = m_learningPart;
+ 
+ 		// Only detect relative mode for CC (encoders), other types are always absolute
+ 		if (statusByte == synthLib::M_CONTROLCHANGE)
+@@ -457,8 +461,12 @@ namespace pluginLib
+ 			if (mapping.feedbackTargets == 0)
+ 				continue;
+ 
+-			auto* param = m_controller.getParameter(mapping.paramName, 0);
+-			if (!param)
++			const auto part = mapping.part == MidiLearnMapping::AutoPart ? 0 : mapping.part;
++			auto* param = m_controller.getParameter(mapping.paramName, part);
++			if (!param || std::any_of(m_paramListenerIds.begin(), m_paramListenerIds.end(), [param](const auto& _entry)
++			{
++				return _entry.first == param;
++			}))
+ 				continue;
+ 
+ 			// Subscribe to parameter changes
+@@ -468,10 +476,10 @@ namespace pluginLib
+ 					const auto origin = _param->getChangeOrigin();
+ 
+ 					// Don't send feedback for MIDI-originated changes (avoid feedback loops)
+-					if (origin == Parameter::Origin::Midi)
++					if (origin == Parameter::Origin::Midi || origin == Parameter::Origin::MidiLearnPart)
+ 						return;
+ 
+-					onParameterChanged(paramName, _param->getValue(), origin);
++					onParameterChanged(paramName, _param->getPart(), _param->getValue(), origin);
+ 				});
+ 
+ 			m_paramListenerIds.emplace_back(param, listenerId);
+@@ -487,7 +495,8 @@ namespace pluginLib
+ 		m_paramListenerIds.clear();
+ 	}
+ 
+-	void MidiLearnTranslator::onParameterChanged(const std::string& _paramName, float _normalizedValue, Parameter::Origin _origin)
++	void MidiLearnTranslator::onParameterChanged(const std::string& _paramName, const uint8_t _part,
++		float _normalizedValue, Parameter::Origin _origin)
+ 	{
+ 		// Find all mappings for this parameter
+ 		const auto mappings = m_preset.findMappingsByParam(_paramName);
+@@ -496,6 +505,10 @@ namespace pluginLib
+ 		{
+ 			if (!mapping || mapping->feedbackTargets == 0)
+ 				continue;
++			const auto part = mapping->part == MidiLearnMapping::AutoPart ? 0 : mapping->part;
++			const auto* param = m_controller.getParameter(_paramName, part);
++			if (!param || param->getPart() != _part)
++				continue;
+ 
+ 			// Create the feedback MIDI event
+ 			const auto source = Controller::parameterOriginToMidiEventSource(_origin);
+diff --git a/source/framework/juce/jucePluginLib/midiLearnTranslator.h b/source/framework/juce/jucePluginLib/midiLearnTranslator.h
+index fd1d1cb8..2144a940 100644
+--- a/source/framework/juce/jucePluginLib/midiLearnTranslator.h
++++ b/source/framework/juce/jucePluginLib/midiLearnTranslator.h
+@@ -50,7 +50,7 @@ namespace pluginLib
+ 		bool processMidiInput(const synthLib::SMidiEvent& _event);
+ 
+ 		// Learning mode
+-		void startLearning(const std::string& _paramName);
++		void startLearning(const std::string& _paramName, uint8_t _part = MidiLearnMapping::AutoPart);
+ 		void cancelLearning();
+ 		bool isLearning() const { return m_isLearning; }
+ 		std::string getLearningParamName() const;
+@@ -84,7 +84,7 @@ namespace pluginLib
+ 		// Parameter feedback
+ 		void subscribeToParameters();
+ 		void unsubscribeFromParameters();
+-		void onParameterChanged(const std::string& _paramName, float _normalizedValue, Parameter::Origin _origin);
++		void onParameterChanged(const std::string& _paramName, uint8_t _part, float _normalizedValue, Parameter::Origin _origin);
+ 		synthLib::SMidiEvent createFeedbackEvent(const MidiLearnMapping& _mapping, float _normalizedValue, synthLib::MidiEventSource _source) const;
+ 
+ 		Controller& m_controller;
+@@ -110,6 +110,7 @@ namespace pluginLib
+ 		// Learning state
+ 		std::atomic<bool> m_isLearning = false;
+ 		std::string m_learningParamName;
++		uint8_t m_learningPart = MidiLearnMapping::AutoPart;
+ 		std::vector<uint8_t> m_learningValues; // Collect values to detect mode
+ 		uint8_t m_learningChannel = 0;
+ 		uint8_t m_learningController = 0;
+diff --git a/source/framework/juce/jucePluginLib/parameter.cpp b/source/framework/juce/jucePluginLib/parameter.cpp
+index f99bcdaf..1e1ad53f 100644
+--- a/source/framework/juce/jucePluginLib/parameter.cpp
++++ b/source/framework/juce/jucePluginLib/parameter.cpp
+@@ -238,6 +238,7 @@ namespace pluginLib
+ 	    case Origin::Derived:
+ 	    case Origin::PresetChange:
+ 	    case Origin::Midi:
++	    case Origin::MidiLearnPart:
+ 	    case Origin::HostAutomation:
+ 		default:
+ 			return false;
+diff --git a/source/framework/juce/jucePluginLib/parameter.h b/source/framework/juce/jucePluginLib/parameter.h
+index e764dda4..1bbc0b09 100644
+--- a/source/framework/juce/jucePluginLib/parameter.h
++++ b/source/framework/juce/jucePluginLib/parameter.h
+@@ -30,7 +30,8 @@ namespace pluginLib
+ 			Midi,
+ 			HostAutomation,
+ 			Ui,
+-			Derived
++			Derived,
++			MidiLearnPart
+ 		};
+ 
+ 		baseLib::Event<Parameter*, bool> onLockedChanged;
+diff --git a/source/framework/juce/jucePluginLib/processor.cpp b/source/framework/juce/jucePluginLib/processor.cpp
+index e58cdce3..add7f072 100644
+--- a/source/framework/juce/jucePluginLib/processor.cpp
++++ b/source/framework/juce/jucePluginLib/processor.cpp
+@@ -298,6 +298,7 @@ namespace pluginLib
+ 		}));
+ 
+ 		m_plugin->setResamplerMode(m_resamplerMode);
++		m_plugin->setRestartMidiClockOnLoop(m_features.restartMidiClockOnLoop);
+ 
+ 		return *m_plugin;
+ 	}
+diff --git a/source/framework/juce/jucePluginLib/processor.h b/source/framework/juce/jucePluginLib/processor.h
+index 45658b02..5958d0b5 100644
+--- a/source/framework/juce/jucePluginLib/processor.h
++++ b/source/framework/juce/jucePluginLib/processor.h
+@@ -87,6 +87,7 @@ namespace pluginLib
+ 			bool midiRoutingMatrix = true; // user-editable routing between device, editor, host and MIDI ports
+ 			bool midiLearn = true;
+ 			bool dspBridge = true; // running the device on a remote DSP bridge server
++			bool restartMidiClockOnLoop = true;
+ 		};
+ 
+ 		Processor(const BusesProperties& _busesProperties, Properties _properties);
+@@ -269,6 +270,7 @@ namespace pluginLib
+ 
+ 	protected:
+ 		void destroyController();
++		bool isBusesLayoutSupported(const BusesLayout&) const override;
+ 
+ 		// Looks for the firmware images again, appends the ones not listed yet and returns their names. A listed image
+ 		// keeps its index, so the selected one stays selected. Called on the message thread
+@@ -286,7 +288,6 @@ namespace pluginLib
+ 		void updateOutputMap();
+ 
+ 		//==============================================================================
+-		bool isBusesLayoutSupported(const BusesLayout&) const override;
+ 	    void getStateInformation (juce::MemoryBlock& destData) override;
+ 	    void getCurrentProgramStateInformation (juce::MemoryBlock& destData) override;
+ 	    void setCurrentProgramStateInformation (const void* data, int sizeInBytes) override;
+diff --git a/source/framework/synthLib/arpeggiator_test.cpp b/source/framework/synthLib/arpeggiator_test.cpp
+index 30660218..c70e0949 100644
+--- a/source/framework/synthLib/arpeggiator_test.cpp
++++ b/source/framework/synthLib/arpeggiator_test.cpp
+@@ -1015,6 +1015,54 @@ namespace
+ 			off(21000, 60), on(21600, 60), off(24600, 60), on(27600, 60), off(30600, 60)
+ 		}));
+ 	}
++
++	void testMidiClockAcrossHostLoop(const uint32_t _blockSize, const bool _restartOnLoop)
++	{
++		ArpDevice device;
++		Plugin plugin(&device, [](auto* _d) { return _d; });
++		plugin.setRestartMidiClockOnLoop(_restartOnLoop);
++		plugin.setHostSamplerate(g_samplerate, g_samplerate);
++		plugin.setBlockSize(_blockSize);
++
++		constexpr uint32_t samplesPerBeat = 24000;
++		constexpr uint32_t loopSamples = samplesPerBeat / 2;
++		constexpr HostLoop loop{true, 0.0, 0.5};
++		std::vector<float> left(_blockSize), right(_blockSize);
++		TAudioOutputs out{};
++		out[0] = left.data();
++		out[1] = right.data();
++		const auto end = (loopSamples * 3 - 1) / _blockSize * _blockSize;
++		for (uint32_t sample = 0; sample < end; sample += _blockSize)
++		{
++			const auto ppq = static_cast<double>(sample % loopSamples) / samplesPerBeat;
++			plugin.process({}, out, _blockSize, 120.0f, ppq, true, true, loop);
++		}
++
++		const auto count = [&](const uint8_t _status)
++		{
++			return std::count_if(device.m_received.begin(), device.m_received.end(),
++				[_status](const Event& _event) { return _event.a == _status; });
++		};
++		EXPECT(count(M_START) == (_restartOnLoop ? 3 : 1));
++		EXPECT(count(M_STOP) == (_restartOnLoop ? 2 : 0));
++		if (!_restartOnLoop)
++		{
++			uint64_t next = 0;
++			for (const auto& event : device.m_received)
++			{
++				if (event.a != M_TIMINGCLOCK)
++					continue;
++				EXPECT(event.time == next || event.time + 1 == next);
++				next += samplesPerBeat / 24;
++			}
++			EXPECT(next >= end);
++		}
++
++		// A seek, even with looping enabled, still restarts the clock.
++		plugin.process({}, out, _blockSize, 120.0f, 4.0, true, true, loop);
++		EXPECT(count(M_START) == (_restartOnLoop ? 4 : 2));
++		EXPECT(count(M_STOP) == (_restartOnLoop ? 3 : 1));
++	}
+ }
+ 
+ int main()
+@@ -1055,6 +1103,10 @@ int main()
+ 	testLeadKeysComeLater();
+ 	testDeviceRunsItsArpeggiators();
+ 	testPluginPlaysTheDevicesArpeggiator();
++	testMidiClockAcrossHostLoop(1000, true);
++	testMidiClockAcrossHostLoop(1000, false);
++	testMidiClockAcrossHostLoop(1024, true);
++	testMidiClockAcrossHostLoop(1024, false);
+ 
+ 	std::puts("arpeggiator_test: all passed");
+ 	return 0;
+diff --git a/source/framework/synthLib/boardThread.h b/source/framework/synthLib/boardThread.h
+index ea712438..a7dba558 100644
+--- a/source/framework/synthLib/boardThread.h
++++ b/source/framework/synthLib/boardThread.h
+@@ -20,7 +20,7 @@
+ namespace synthLib
+ {
+ 	// Runs a board on a worker thread. TBoard provides SampleFrame renderSample(), addMidiEvent(const SMidiEvent&)
+-	// and readMidiOut(std::vector<SMidiEvent>&). A board with audio input also provides setInput(const SampleFrame&),
++	// and readMidiOut(std::vector<SMidiEvent>&). A board with audio input also provides setInput(const InputFrame&),
+ 	// called with its input frame before every renderSample().
+ 	//
+ 	// Latency is added by letting the board run ahead of the host, MIDI and audio input are scheduled that many samples
+@@ -34,11 +34,12 @@ namespace synthLib
+ 	class BoardThread
+ 	{
+ 	public:
+-		using SampleFrame = std::pair<int32_t, int32_t>;
++		using SampleFrame = decltype(std::declval<TBoard&>().renderSample());
++		using InputFrame = std::pair<int32_t, int32_t>;
+ 
+ 	private:
+ 		template<typename T, typename = void> struct HasInput : std::false_type {};
+-		template<typename T> struct HasInput<T, std::void_t<decltype(std::declval<T&>().setInput(SampleFrame{}))>> : std::true_type {};
++		template<typename T> struct HasInput<T, std::void_t<decltype(std::declval<T&>().setInput(InputFrame{}))>> : std::true_type {};
+ 		static constexpr bool BoardHasInput = HasInput<TBoard>::value;
+ 
+ 	public:
+@@ -64,7 +65,7 @@ namespace synthLib
+ 
+ 		// Returns _count frames, valid until the next call. MIDI output of the board is appended to _midiOut.
+ 		// _input, if not null, holds _count frames of audio input for a board that takes it
+-		const SampleFrame* process(const uint32_t _count, const uint32_t _requiredLatency, std::vector<synthLib::SMidiEvent>& _midiIn, std::vector<synthLib::SMidiEvent>& _midiOut, const SampleFrame* _input = nullptr)
++		const SampleFrame* process(const uint32_t _count, const uint32_t _requiredLatency, std::vector<synthLib::SMidiEvent>& _midiIn, std::vector<synthLib::SMidiEvent>& _midiOut, const InputFrame* _input = nullptr)
+ 		{
+ 			const auto samples = schedule(_count, _requiredLatency, _midiIn, _input);
+ 
+@@ -101,7 +102,7 @@ namespace synthLib
+ 
+ 		// The first half of process(): the worker starts on the block, the call returns at once. Follow it with
+ 		// finish() for the same _count, nothing else in between
+-		void begin(const uint32_t _count, const uint32_t _requiredLatency, std::vector<synthLib::SMidiEvent>& _midiIn, const SampleFrame* _input = nullptr)
++		void begin(const uint32_t _count, const uint32_t _requiredLatency, std::vector<synthLib::SMidiEvent>& _midiIn, const InputFrame* _input = nullptr)
+ 		{
+ 			const auto samples = schedule(_count, _requiredLatency, _midiIn, _input);
+ 
+@@ -149,7 +150,7 @@ namespace synthLib
+ 
+ 		// Puts the MIDI and the audio input of a block of _count host samples at the board samples they are due at.
+ 		// Returns how many board samples the block takes: more while a latency builds up, fewer while one is removed
+-		uint32_t schedule(const uint32_t _count, const uint32_t _requiredLatency, std::vector<synthLib::SMidiEvent>& _midiIn, const SampleFrame* _input)
++		uint32_t schedule(const uint32_t _count, const uint32_t _requiredLatency, std::vector<synthLib::SMidiEvent>& _midiIn, const InputFrame* _input)
+ 		{
+ 			// an event due before its job starts is applied at the job start, behind the ones already pending
+ 			const uint64_t jobStart = m_scheduledSamples;
+@@ -340,7 +341,7 @@ namespace synthLib
+ 
+ 				// cleared once used, a sample whose input never came gets silence
+ 				if constexpr (BoardHasInput)
+-					m_board.setInput(std::exchange(m_inputRing[m_processed & RingMask], SampleFrame{}));
++					m_board.setInput(std::exchange(m_inputRing[m_processed & RingMask], InputFrame{}));
+ 
+ 				_dst[i] = m_board.renderSample();
+ 				++m_processed;
+@@ -390,6 +391,6 @@ namespace synthLib
+ 
+ 		// audio input by board sample: the audio thread fills a job's samples before requesting it, the renderer reads
+ 		// and clears samples of jobs requested earlier
+-		std::vector<SampleFrame> m_inputRing;
++		std::vector<InputFrame> m_inputRing;
+ 	};
+ }
+diff --git a/source/framework/synthLib/plugin.cpp b/source/framework/synthLib/plugin.cpp
+index 31962ff9..0d1a4a09 100644
+--- a/source/framework/synthLib/plugin.cpp
++++ b/source/framework/synthLib/plugin.cpp
+@@ -153,8 +153,9 @@ namespace synthLib
+ 
+ 		m_clockJumps.clear();
+ 
+-		const auto discontinuity = updateTransport(_bpm, _ppqPos, _isPlaying, _hasPpqPosition, _count);
+-		if (discontinuity == TransportDiscontinuity::Seek)
++		bool wrapped = false;
++		const auto discontinuity = updateTransport(_bpm, _ppqPos, _isPlaying, _hasPpqPosition, _count, _loop, wrapped);
++		if (discontinuity == TransportDiscontinuity::Seek && (m_restartMidiClockOnLoop || !wrapped))
+ 			m_clockJumps.push_back({0, _ppqPos});
+ 		if (discontinuity != TransportDiscontinuity::None)
+ 		{
+@@ -526,7 +527,7 @@ namespace synthLib
+ 	}
+ 
+ 	TransportDiscontinuity Plugin::updateTransport(const float _bpm, const double _ppqPos, const bool _isPlaying,
+-		const bool _hasPpqPosition, const size_t _sampleCount)
++		const bool _hasPpqPosition, const size_t _sampleCount, const HostLoop& _loop, bool& _wrapped)
+ 	{
+ 		TransportDiscontinuity result = TransportDiscontinuity::None;
+ 		if (m_transportInitialized)
+@@ -553,7 +554,16 @@ namespace synthLib
+ 				// A wrap already placed in the last block is not a jump. Should the host not have taken it after
+ 				// all, a second marker would only cut the notes again, so a straight run passes as well.
+ 				if (isJumpFrom(m_lastPpqPos) && isJumpFrom(m_lastPpqPos - m_loopWrapPpq))
++				{
+ 					result = TransportDiscontinuity::Seek;
++					// Some hosts split the block at the loop end. No in-block marker was emitted in that case.
++					const auto next = m_lastPpqPos + expected;
++					const auto length = _loop.ppqEnd - _loop.ppqStart;
++					_wrapped = _loop.active && length > 0.0 && m_lastPpqPos >= _loop.ppqStart - 0.01 &&
++						m_lastPpqPos < _loop.ppqEnd && next >= _loop.ppqEnd - 0.01 &&
++						_ppqPos >= _loop.ppqStart - 0.01 && _ppqPos < _loop.ppqEnd &&
++						std::abs(next - length - _ppqPos) <= 0.01;
++				}
+ 			}
+ 		}
+ 
+@@ -618,7 +628,8 @@ namespace synthLib
+ 			transport.offset = offset;
+ 			stampTransportGeneration(transport);
+ 			m_midiIn.insert(markerIt + 1, transport);
+-			m_clockJumps.push_back({static_cast<uint32_t>(offset), transport.transport.ppqPos});
++			if (m_restartMidiClockOnLoop)
++				m_clockJumps.push_back({static_cast<uint32_t>(offset), transport.transport.ppqPos});
+ 
+ 			m_loopWrapPpq += length;
+ 		}
+diff --git a/source/framework/synthLib/plugin.h b/source/framework/synthLib/plugin.h
+index 6f1dcef9..cd29c346 100644
+--- a/source/framework/synthLib/plugin.h
++++ b/source/framework/synthLib/plugin.h
+@@ -79,6 +79,8 @@ namespace synthLib
+ 		// with timing clocks forever. Set it on every Plugin you build: replacing a device builds a
+ 		// new one, and forgetting it there fails silently.
+ 		void setMidiClockEnabled(bool _enabled);
++		// Set during construction to keep MIDI clock running through host loop wraps, but not seeks.
++		void setRestartMidiClockOnLoop(bool _enabled) { m_restartMidiClockOnLoop = _enabled; }
+ 
+ 		// A device whose firmware retunes its clock is noticed on the audio thread, but
+ 		// switching the resampler over allocates and builds filter tables, so the work is
+@@ -102,7 +104,7 @@ namespace synthLib
+ 		void processMidiInEvents(size_t _maxEvents = size_t(-1));
+ 		void processMidiInEvent(const SMidiEvent& _ev);
+ 		TransportDiscontinuity updateTransport(float _bpm, double _ppqPos, bool _isPlaying, bool _hasPpqPosition,
+-			size_t _sampleCount);
++			size_t _sampleCount, const HostLoop& _loop, bool& _wrapped);
+ 		void insertLoopWraps(float _bpm, double _ppqPos, bool _isPlaying, bool _hasPpqPosition, size_t _sampleCount,
+ 			const HostLoop& _loop);
+ 		void stampTransportGeneration(SMidiEvent& _event) const;
+@@ -144,6 +146,7 @@ namespace synthLib
+ 
+ 		MidiClock m_midiClock;
+ 		bool m_midiClockEnabled = true;
++		bool m_restartMidiClockOnLoop = true;
+ 		// This block's seek and loop wraps, in order, for the MIDI clock to start over at. Cleared, never freed
+ 		std::vector<MidiClock::Jump> m_clockJumps;
+ 
+diff --git a/source/framework/tools/midiLearnTest/midiLearnTest.cpp b/source/framework/tools/midiLearnTest/midiLearnTest.cpp
+index 011d83a7..bca4149f 100644
+--- a/source/framework/tools/midiLearnTest/midiLearnTest.cpp
++++ b/source/framework/tools/midiLearnTest/midiLearnTest.cpp
+@@ -14,6 +14,8 @@
+ #include "jucePluginLib/midiLearnPreset.h"
+ #include "jucePluginLib/midiLearnManager.h"
+ #include "jucePluginLib/midiLearnTranslator.h"
++#include "jucePluginLib/controller.h"
++#include "jucePluginLib/processor.h"
+ 
+ #include "synthLib/midiTypes.h"
+ 
+@@ -66,6 +68,110 @@ void testMidiLearnMapping()
+ 	std::cout << "  MidiLearnMapping tests passed!" << std::endl;
+ }
+ 
++namespace
++{
++	const char* parameterFiles[] = {"midi_learn_test_parameters.json"};
++	const char* parameterResources[] = {"parameters"};
++
++	const char* getParameterResource(const char*, int& _size)
++	{
++		static constexpr char json[] = R"({
++			"valuelists": {},
++			"parameterdescriptiondefaults": {"isPublic":true,"isDiscrete":false,"isBool":false,"isBipolar":false,
++				"min":0,"max":127,"page":0,"class":"","toText":""},
++			"parameterdescriptions": [{"index":42,"name":"Resonance","default":0}]
++		})";
++		_size = sizeof(json) - 1;
++		return json;
++	}
++
++	class PartTestProcessor final : public Processor
++	{
++	public:
++		PartTestProcessor() : Processor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true),
++			{"MidiLearnTest", "The Usual Suspects", true, true, false, false, "MLTs", "",
++				{1, parameterFiles, parameterResources, getParameterResource}}) {}
++		synthLib::Device* newDevice(const synthLib::DeviceCreateParams&) override { return nullptr; }
++		juce::AudioProcessorEditor* createEditor() override { return nullptr; }
++		bool hasEditor() const override { return false; }
++		Controller* createController() override { return nullptr; }
++	};
++
++	class PartTestController final : public Controller
++	{
++	public:
++		explicit PartTestController(Processor& _processor) : Controller(_processor, parameterFiles[0])
++		{
++			TEST_ASSERT(getParameterDescriptions().isValid());
++			registerParams(_processor);
++		}
++		uint8_t getPartCount() const override { return 2; }
++		void sendParameterChange(const Parameter&, ParamValue, Parameter::Origin) override {}
++		bool parseSysexMessage(const SysEx&, synthLib::MidiEventSource) override { return false; }
++		void onStateLoaded() override {}
++	};
++
++	void testLearnSeparateParts()
++	{
++		PartTestProcessor processor;
++		PartTestController controller(processor);
++		MidiLearnTranslator translator(controller, controller.getParameterDescriptions().getControllerMap());
++		MidiLearnPreset preset("Parts");
++		MidiLearnMapping legacyMapping;
++		legacyMapping.paramName = "Resonance";
++		legacyMapping.controller = 74;
++		preset.addMapping(legacyMapping);
++		preset.setDefaultFeedbackTargets(MidiLearnMapping::Physical);
++		translator.setOnMappingLearned([&preset](const MidiLearnMapping& _mapping) { preset.addLearnedMapping(_mapping); });
++
++		const auto cc = [&translator](const uint8_t _channel, const uint8_t _value)
++		{
++			synthLib::SMidiEvent event(synthLib::MidiEventSource::Host);
++			event.a = 0xb0 | _channel;
++			event.b = 74;
++			event.c = _value;
++			TEST_ASSERT(translator.processMidiInput(event));
++		};
++
++		for (uint8_t part = 0; part < 2; ++part)
++		{
++			translator.startLearning("Resonance", part);
++			cc(part, 20);
++			cc(part, 25);
++			TEST_ASSERT(preset.getMappings().size() == part + 1u);
++			TEST_ASSERT(preset.getMappings().back().part == part);
++			TEST_ASSERT(preset.getMappings().back().channel == part);
++		}
++
++		MidiLearnPreset restored;
++		TEST_ASSERT(restored.fromJson(preset.toJson()));
++		TEST_ASSERT(restored == preset);
++		translator.setPreset(restored);
++
++		std::vector<uint8_t> feedbackChannels;
++		translator.setOnSendMidiOutput([&](const synthLib::MidiEventSource _target, const synthLib::SMidiEvent& _event)
++		{
++			TEST_ASSERT(_target == synthLib::MidiEventSource::Physical);
++			feedbackChannels.push_back(MidiLearnMapping::getChannel(_event));
++		});
++
++		auto* upper = controller.getParameter("Resonance", 0);
++		auto* lower = controller.getParameter("Resonance", 1);
++		TEST_ASSERT(upper && lower && upper != lower);
++		cc(0, 30);
++		TEST_ASSERT(upper->getUnnormalizedValue() == 30 && lower->getUnnormalizedValue() == 0);
++		cc(1, 90);
++		TEST_ASSERT(upper->getUnnormalizedValue() == 30 && lower->getUnnormalizedValue() == 90);
++		// Deliver the normally asynchronous JUCE Value callbacks without running the event loop.
++		upper->getValueObject().getValueSource().sendChangeMessage(true);
++		lower->getValueObject().getValueSource().sendChangeMessage(true);
++		TEST_ASSERT(feedbackChannels.empty());
++		lower->setUnnormalizedValueNotifyingHost(100, Parameter::Origin::Ui);
++		lower->getValueObject().getValueSource().sendChangeMessage(true);
++		TEST_ASSERT(feedbackChannels == std::vector<uint8_t>{1});
++	}
++}
++
+ void testMidiLearnMappingSMidiEvent()
+ {
+ 	std::cout << "Testing MidiLearnMapping with SMidiEvent..." << std::endl;
+@@ -892,6 +998,7 @@ void testMidiLearnMixedTypes()
+ int main()
+ {
+ 	baseLib::disableErrorDialogs();
++	const juce::ScopedJuceInitialiser_GUI juceInit;
+ 
+ 	try
+ 	{
+@@ -899,6 +1006,7 @@ int main()
+ 		std::cout << std::endl;
+ 
+ 		testMidiLearnMapping();
++		testLearnSeparateParts();
+ 		testMidiLearnMappingSMidiEvent();
+ 		testMidiLearnPreset();
+ 		testMidiLearnManager();
+diff --git a/source/ronaldo/je8086/jeJucePlugin/jeController.cpp b/source/ronaldo/je8086/jeJucePlugin/jeController.cpp
+index d64cf339..21c2648b 100644
+--- a/source/ronaldo/je8086/jeJucePlugin/jeController.cpp
++++ b/source/ronaldo/je8086/jeJucePlugin/jeController.cpp
+@@ -134,7 +134,7 @@ namespace jeJucePlugin
+ 			return;
+ 		}
+ 
+-		// if both parts are selected, apply the change to the other part as well
++		// Mirror panel edits in Both mode, but not MIDI Learn mappings that explicitly target one part.
+ 		if (desc.page != g_paramPagePerformance && isBothSelected() && _parameter.getPart() == getCurrentPart())
+ 		{
+ 			if (_origin == pluginLib::Parameter::Origin::Ui || _origin == pluginLib::Parameter::Origin::Midi)
+diff --git a/source/ronaldo/je8086/jeJucePlugin/jeEditor.h b/source/ronaldo/je8086/jeJucePlugin/jeEditor.h
+index 752136a3..916beb55 100644
+--- a/source/ronaldo/je8086/jeJucePlugin/jeEditor.h
++++ b/source/ronaldo/je8086/jeJucePlugin/jeEditor.h
+@@ -45,6 +45,7 @@ namespace jeJucePlugin
+ 		const JeLcd* getLcd() const { return m_lcd.get(); }
+ 		void onFocusedParameterChanged(const std::string& _name, const std::string& _value) override;
+ 		void initContextMenu(juceRmlUi::Menu& _menu) override;
++		bool midiLearnTargetsSelectedPart() const override { return true; }
+ 
+ 		// the LCD shows that the device started or stopped playing its demo songs
+ 		void onDemoChanged(bool _playing);
+diff --git a/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.cpp b/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.cpp
+index 83302159..e184589f 100644
+--- a/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.cpp
++++ b/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.cpp
+@@ -25,9 +25,16 @@ namespace jeJucePlugin
+ 	AudioPluginAudioProcessor::AudioPluginAudioProcessor() :
+ 	    Processor(BusesProperties()
+ 	                   .withOutput("Out AB", juce::AudioChannelSet::stereo(), true)
++	                   .withOutput("Upper", juce::AudioChannelSet::stereo(), true)
++	                   .withOutput("Lower", juce::AudioChannelSet::stereo(), true)
+ 	                   .withInput("Input", juce::AudioChannelSet::stereo(), true)
+ 		, {}, pluginLib::initProcessorProperties())
+ 	{
++		// Comparison build: keep time-based effects on a continuous MIDI clock across loops.
++		auto features = getFeatures();
++		features.restartMidiClockOnLoop = false;
++		setFeatures(features);
++
+ 		// "ROM " v1: the device type, then the name. Of several images that match, the first one wins
+ 		FirmwareChunk chunk{"ROM ", 1};
+ 		chunk.write = [this](baseLib::BinaryStream& _s, const uint32_t _index)
+@@ -56,6 +63,20 @@ namespace jeJucePlugin
+ 		setPatchManager(new PatchManager(*this));
+ 	}
+ 
++	bool AudioPluginAudioProcessor::isBusesLayoutSupported(const BusesLayout& _layout) const
++	{
++		if (!Processor::isBusesLayoutSupported(_layout))
++			return false;
++
++		for (int i = 1; i < _layout.outputBuses.size(); ++i)
++		{
++			const auto& bus = _layout.outputBuses.getReference(i);
++			if (!bus.isDisabled() && bus != juce::AudioChannelSet::stereo())
++				return false;
++		}
++		return true;
++	}
++
+ 	jucePluginEditorLib::PluginEditorState* AudioPluginAudioProcessor::createEditorState()
+ 	{
+ 		return new jucePluginEditorLib::PluginEditorStateT<jeJucePlugin::Editor>(*this, g_includedSkins);
+diff --git a/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.h b/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.h
+index a172362a..58613138 100644
+--- a/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.h
++++ b/source/ronaldo/je8086/jeJucePlugin/jePluginProcessor.h
+@@ -26,6 +26,7 @@ namespace jeJucePlugin
+ 		std::vector<const jeLib::Rom*> getRoms() const;
+ 
+     private:
++		bool isBusesLayoutSupported(const BusesLayout& _layout) const override;
+ 		std::vector<std::string> findNewFirmwareImages() override;
+ 
+ 		// Append only, each ROM in an allocation of its own: a state loaded on the host's thread uses them while a reboot
+diff --git a/source/ronaldo/je8086/jeLib/device.cpp b/source/ronaldo/je8086/jeLib/device.cpp
+index 1a2adb06..7e8d6971 100644
+--- a/source/ronaldo/je8086/jeLib/device.cpp
++++ b/source/ronaldo/je8086/jeLib/device.cpp
+@@ -175,7 +175,7 @@ namespace jeLib
+ 
+ 	uint32_t Device::getChannelCountOut()
+ 	{
+-		return 2;
++		return 6;
+ 	}
+ 
+ 	uint64_t Device::getDspClockHz() const
+@@ -227,8 +227,12 @@ namespace jeLib
+ 		{
+ 			const auto& s = frames[i];
+ 
+-			_outputs[0][i] = dspWordToFloat(s.first) * m_masterVolume;
+-			_outputs[1][i] = dspWordToFloat(s.second) * m_masterVolume;
++			_outputs[0][i] = dspWordToFloat(s.mix.first) * m_masterVolume;
++			_outputs[1][i] = dspWordToFloat(s.mix.second) * m_masterVolume;
++			if (_outputs[2]) _outputs[2][i] = dspWordToFloat(s.upper.first) * m_masterVolume;
++			if (_outputs[3]) _outputs[3][i] = dspWordToFloat(s.upper.second) * m_masterVolume;
++			if (_outputs[4]) _outputs[4][i] = dspWordToFloat(s.lower.first) * m_masterVolume;
++			if (_outputs[5]) _outputs[5][i] = dspWordToFloat(s.lower.second) * m_masterVolume;
+ 		}
+ 	}
+ 
+diff --git a/source/ronaldo/je8086/jeLib/je8086.cpp b/source/ronaldo/je8086/jeLib/je8086.cpp
+index a5451022..79e87a71 100644
+--- a/source/ronaldo/je8086/jeLib/je8086.cpp
++++ b/source/ronaldo/je8086/jeLib/je8086.cpp
+@@ -45,6 +45,26 @@ namespace jeLib
+ 		// CH is the last of them: 0-15 = channel 1-16, 16 = ALL
+ 		constexpr uint32_t RackRemoteKeyboardChannel = 0x217028;
+ 		constexpr uint8_t RemoteKeyboardChannelAll = 16;
++
++		// JP-8000 v1.05: the last ESP's core 0 sums these four post-effect IRAM words into the DAC pair.
++		// Match the mixer instructions rather than assuming another firmware uses the same scratch addresses.
++		bool hasKeyboardPartOutputs(const uint32_t* _program)
++		{
++			constexpr std::array<uint32_t, 10> mix = {
++				0x04c640, 0x00ca00, 0x00ce40, 0x00d200, 0x007900,
++				0x147900, 0x10c600, 0x10ca40, 0x10ce00, 0x10d240
++			};
++			const auto* mixer = _program + 0x15e;
++			for (size_t i = 0; i < mix.size(); ++i)
++			{
++				// The two MACs for the shared mixer input change shift and coefficient with the performance.
++				// The four part taps and their gains are unchanged.
++				const uint32_t mask = i == 4 || i == 5 ? ~0x3ffu : ~0u;
++				if ((mixer[i] & mask) != (mix[i] & mask))
++					return false;
++			}
++			return true;
++		}
+ 	}
+ 
+ 	Je8086::Je8086(const std::vector<uint8_t>& _romData, const std::vector<uint8_t>& _ramData)
+@@ -215,20 +235,34 @@ namespace jeLib
+ 	void Je8086::runDsps()
+ 	{
+ 		const uint64_t dspCycles = m_machine.now() * 1323 / 625;
+-		const auto onFrame = [this](const int32_t _left, const int32_t _right) { onReceiveSample(_left, _right); };
+-
+ 		if (!m_rackAsics)
+ 		{
+-			m_keyboardAsics->runForCycles(dspCycles, onFrame);
++			m_keyboardAsics->runForCycles(dspCycles, [this](const int32_t _left, const int32_t _right)
++			{
++				SampleFrame frame{{_left, _right}};
++				const auto& mixer = m_keyboardAsics->last();
++				if (hasKeyboardPartOutputs(mixer.interpreter().wordsOf(0)) && !mixer.runtime().core[0].accA.outputClear)
++				{
++					// Read before sync moves the circular memory. The final mix uses a half gain per part.
++					const auto partSample = [&mixer](const uint8_t _address)
++					{
++						const auto value = esp::se<24>(mixer.readIRAM0(_address));
++						return value >= 0 ? value / 2 : (value - 1) / 2;
++					};
++					frame.upper = {partSample(0x31), partSample(0x32)};
++					frame.lower = {partSample(0x33), partSample(0x34)};
++				}
++				onReceiveSample(frame);
++			});
+ 			return;
+ 		}
+ 
+ 		const auto onRackFrame = [this](const int32_t _left, const int32_t _right)
+ 		{
+-			onReceiveSample(_left, _right);
++			onReceiveSample({{_left, _right}});
+ 
+ 			// the next frame's converter input
+-			const auto in = m_inputRead != m_inputWrite ? m_input[m_inputRead++ % m_input.size()] : SampleFrame{};
++			const auto in = m_inputRead != m_inputWrite ? m_input[m_inputRead++ % m_input.size()] : StereoFrame{};
+ 			auto& asic0 = m_rackAsics->first();
+ 			asic0.writeGRAM(in.first, g_rackAdcLeft);
+ 			asic0.writeGRAM(in.second, g_rackAdcRight);
+@@ -239,7 +273,7 @@ namespace jeLib
+ 			m_faders.setFader(je8080::FaderAsic0EspDac, (m_rackAsics->first().readGRAM(0xe8) >> 6) & 1023);
+ 	}
+ 
+-	void Je8086::setInput(const SampleFrame& _frame)
++	void Je8086::setInput(const StereoFrame& _frame)
+ 	{
+ 		if (m_isRack)
+ 			m_input[m_inputWrite++ % m_input.size()] = _frame;
+@@ -288,7 +322,7 @@ namespace jeLib
+ 		m_midiOutParser.write(_byte);
+ 	}
+ 
+-	void Je8086::onReceiveSample(const int32_t _left, const int32_t _right)
++	void Je8086::onReceiveSample(const SampleFrame& _frame)
+ 	{
+ 		// Hand over any controller value held back whose interval has passed, so it
+ 		// reaches the limiter in time to be drained below.
+@@ -298,7 +332,7 @@ namespace jeLib
+ 		m_midiInRateLimiter.processSample();
+ 		if (m_isRack)
+ 			m_remoteKeyboardRateLimiter.processSample();
+-		m_sampleBuffer.emplace_back(_left, _right);
++		m_sampleBuffer.push_back(_frame);
+ 	}
+ 
+ 	void Je8086::purgeSuperseded(const synthLib::SysexBuffer& _sysex)
+diff --git a/source/ronaldo/je8086/jeLib/je8086.h b/source/ronaldo/je8086/jeLib/je8086.h
+index 998c9c4e..fce0c0f5 100644
+--- a/source/ronaldo/je8086/jeLib/je8086.h
++++ b/source/ronaldo/je8086/jeLib/je8086.h
+@@ -18,7 +18,11 @@ namespace jeLib
+ 	class Je8086
+ 	{
+ 	public:
+-		using SampleFrame = std::pair<int32_t, int32_t>; // left, right
++		using StereoFrame = std::pair<int32_t, int32_t>; // left, right
++		struct SampleFrame
++		{
++			StereoFrame mix{}, upper{}, lower{};
++		};
+ 		using SampleBuffer = std::vector<SampleFrame>;
+ 
+ 		// H8/3002 at 16 MHz; the DSPs step at 33.8688 MHz (1323/625 of it).
+@@ -39,7 +43,7 @@ namespace jeLib
+ 
+ 		// The JP-8080's A/D converter, one frame per rendered sample: left INST/LOWER, right VOCAL/UPPER, 24-bit words.
+ 		// The keyboard has no audio input.
+-		void setInput(const SampleFrame& _frame);
++		void setInput(const StereoFrame& _frame);
+ 
+ 		// One sample period of the machine (the DSPs run for the same time).
+ 		void step();
+@@ -64,7 +68,7 @@ namespace jeLib
+ 
+ 	private:
+ 		void onReceiveMidiByte(uint8_t _byte);
+-		void onReceiveSample(int32_t _left, int32_t _right);
++		void onReceiveSample(const SampleFrame& _frame);
+ 		// to the input the event arrives at on the hardware, see m_remoteKeyboardRateLimiter
+ 		void writeMidiIn(const synthLib::SMidiEvent& _ev);
+ 		// drops what waits for the part of the temp performance that _sysex replaces as a whole
+@@ -99,7 +103,7 @@ namespace jeLib
+ 
+ 		// A step runs the DSPs up to a few frames ahead of renderSample(), the converter frames wait here for them
+ 		static constexpr uint32_t InputDelay = 4;
+-		std::array<SampleFrame, 64> m_input{};
++		std::array<StereoFrame, 64> m_input{};
+ 		uint32_t m_inputRead = 0;
+ 		uint32_t m_inputWrite = InputDelay;
+ 		synthLib::MidiRateLimiter m_midiInRateLimiter;
